@@ -681,6 +681,15 @@ def _run(
         # point of the button.
         if not dry_run:
             done = install_approved(db, config, progress=progress)
+            # With deletion on nothing waits for a human, so whatever is still
+            # held -- encoded before the switch was flipped, or brought back by
+            # --recheck-quarantine -- goes in the same way instead of sitting
+            # in scratch until somebody remembers `--install-held`.
+            if config.safety.delete_original_on_success:
+                held = install_held(db, config, progress=progress)
+                for name in ("attempted", "succeeded", "failed", "deleted",
+                             "saved_bytes"):
+                    setattr(done, name, getattr(done, name) + getattr(held, name))
             discarded = discard_rejected(db, config, progress=progress)
             if done.attempted or discarded:
                 stats.installed += done.succeeded
@@ -691,7 +700,7 @@ def _run(
                 if progress:
                     parts = []
                     if done.succeeded:
-                        parts.append(f"installed {done.succeeded} approved "
+                        parts.append(f"installed {done.succeeded} waiting "
                                      f"({done.saved_bytes / GB:.2f} GB reclaimed)")
                     if done.failed:
                         parts.append(f"{done.failed} would not install")

@@ -1265,6 +1265,38 @@ class TestApprovalFromReview:
         assert stats.attempted == 0
         assert "delete_original_on_success is off" in stats.stopped_because
 
+    def test_the_loop_installs_held_outputs_once_the_master_switch_is_on(
+        self, db, config, tmp_path, monkeypatch
+    ):
+        """No approval stage: with deletion on, nothing waits for a human."""
+        self._held(db, config, tmp_path, monkeypatch, state="held")
+        config.safety.delete_original_on_success = True
+        monkeypatch.setattr(
+            schedule, "may_work_now",
+            lambda cfg: schedule.WorkWindow(True, 4, 0, "test", is_night=True),
+        )
+
+        stats = worker.run(db, config, limit=1, execute=True, progress=None)
+
+        assert stats.installed == 1
+        assert stats.deleted == 1
+        assert db.scalar("SELECT COUNT(*) FROM decision") == 0
+        assert db.one("SELECT * FROM outcome")["original_deleted"] == 1
+
+    def test_the_loop_leaves_held_outputs_alone_while_the_switch_is_off(
+        self, db, config, tmp_path, monkeypatch
+    ):
+        self._held(db, config, tmp_path, monkeypatch, state="held")
+        monkeypatch.setattr(
+            schedule, "may_work_now",
+            lambda cfg: schedule.WorkWindow(True, 4, 0, "test", is_night=True),
+        )
+
+        stats = worker.run(db, config, limit=1, execute=True, progress=None)
+
+        assert stats.installed == 0
+        assert db.scalar("SELECT state FROM decision") == "held"
+
     def test_rejecting_removes_both_copies_and_never_the_original(
         self, db, config, tmp_path, monkeypatch
     ):
