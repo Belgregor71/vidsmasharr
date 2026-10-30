@@ -44,10 +44,8 @@ def is_hardware(encoder: str) -> bool:
 
 def _scale_expr(kind: str, target_height: int) -> str:
     """Even-width preserving scale. -2 keeps the aspect and forces divisibility
-    by 2, which every HEVC encoder requires."""
-    if kind == "vaapi":
-        # scale_vaapi wants explicit values; -2 is supported for w.
-        return f"scale_vaapi=w=-2:h={target_height}"
+    by 2, which every HEVC encoder requires. There is no VAAPI kind: VAAPI
+    encodes scale in software (see build_video_args)."""
     if kind == "qsv":
         return f"scale_qsv=w=-2:h={target_height}"
     return f"scale=-2:{target_height}:flags=lanczos"
@@ -63,19 +61,27 @@ def build_video_args(spec: VideoSpec, vaapi_device: Path | str) -> tuple[list[st
 
     if _is_vaapi(spec.encoder):
         pre = ["-init_hw_device", f"vaapi=va:{device}", "-filter_hw_device", "va"]
-        if spec.hw_decode:
+        if spec.target_height:
+            # Downscale on the CPU, encode on the GPU. scale_vaapi on this
+            # iHD driver softens the picture and shifts its colour, and its
+            # mode=hq and out_color_* options are silently ignored: on a 4K
+            # anime clip at qp 23 it cost 6.7 VMAF against a lanczos scale
+            # feeding the same encoder (83.0 vs 89.7), and the softened frames
+            # compressed 6% worse as well. Decode in software too, whatever
+            # hw_decode says: reading 4K surfaces back out of the GPU for the
+            # scaler is the slow part, not the scaler. Measured on 5s of 4K
+            # with the box busy: hardware decode then lanczos 1.0 fps (any
+            # scaler, any thread count), software decode then lanczos 3.5 fps,
+            # the old all-GPU path 5.5 fps. Only 4K SDR takes this path, so
+            # the CPU cost is paid on a handful of files.
+            vf = ",".join([_scale_expr("sw", spec.target_height), "format=nv12", "hwupload"])
+        elif spec.hw_decode:
             # Decode straight into VAAPI surfaces: no round trip through system
             # RAM, which matters a lot on a 4GB box with slow memory.
             pre += ["-hwaccel", "vaapi", "-hwaccel_output_format", "vaapi"]
-            chain = []
-            if spec.target_height:
-                chain.append(_scale_expr("vaapi", spec.target_height))
-            vf = ",".join(chain) if chain else None
+            vf = None
         else:
-            chain = ["format=nv12", "hwupload"]
-            if spec.target_height:
-                chain.append(_scale_expr("vaapi", spec.target_height))
-            vf = ",".join(chain)
+            vf = "format=nv12,hwupload"
 
         out = ["-c:v", spec.encoder, "-rc_mode", "CQP", "-qp", str(int(spec.quality))]
         if vf:
@@ -184,16 +190,21 @@ def build_vmaf_command(
     reference: Path | str,
     log_path: Path | str,
     threads: int = 2,
-    reference_height: int | None = None,
+    score_height: int | None = None,
     start_s: float | None = None,
     duration_s: float | None = None,
     fps: str | float | None = None,
+    distorted_shift_s: float = 0.0,
 ) -> list[str]:
     """Score `distorted` against `reference`.
 
-    When the encode downscaled, the distorted stream is scaled back up to the
-    reference resolution before comparison. That is the meaningful question for
-    us: how does the smaller file look on a TV that will upscale it anyway.
+    When the encode downscaled, pass the output height as `score_height`: the
+    reference is scaled down to it with lanczos and the two are compared at
+    the output's own resolution. Upscaling the output back to 4K instead, which
+    this did until 2026-10, asks the default model -- trained for 1080p
+    viewing -- to judge a 4K frame, and charges the encode for the scoring
+    upscale: a perfect downscale with no encode at all scored only 96.7 that
+    way. The question is whether the encode kept what a 1080p file can hold.
 
     `fps` forces both legs to one frame rate before they meet libvmaf, and
     must be passed whenever a real score matters. Matroska stores timestamps in
@@ -210,10 +221,15 @@ def build_vmaf_command(
     45-minute episode answer the question in a minute rather than an hour. The
     seek goes before each -i so ffmpeg seeks rather than decoding and
     discarding, and both inputs get the same seek so the streams stay aligned.
+
+    `distorted_shift_s` moves the distorted seek alone, to re-pair a source
+    whose timestamps the encode did not keep: a source with two frames on one
+    timestamp is re-timed evenly by the encoder, and from that point on every
+    output frame sits one slot from its source frame. See check_quality.
     """
     scale = ""
-    if reference_height:
-        scale = f"scale=-2:{reference_height}:flags=bicubic,"
+    if score_height:
+        scale = f"scale=-2:{score_height}:flags=lanczos,"
     rate = f"fps={fps}," if fps else ""
 
     # log_path goes through two levels of parsing (filtergraph, then filter
@@ -221,21 +237,28 @@ def build_vmaf_command(
     # Pass a bare filename and run ffmpeg with cwd set to the log's directory
     # instead -- that works identically on Linux and Windows.
     graph = (
-        f"[0:v]{scale}{rate}setpts=PTS-STARTPTS,format=yuv420p[dist];"
-        f"[1:v]{rate}setpts=PTS-STARTPTS,format=yuv420p[ref];"
+        f"[0:v]{rate}setpts=PTS-STARTPTS,format=yuv420p[dist];"
+        f"[1:v]{scale}{rate}setpts=PTS-STARTPTS,format=yuv420p[ref];"
         f"[dist][ref]libvmaf=log_fmt=json:log_path={_escape_filter_path(log_path)}"
         f":n_threads={threads}"
     )
-    seek: list[str] = []
-    if start_s is not None:
-        seek += ["-ss", f"{start_s:.3f}"]
-    if duration_s is not None:
-        seek += ["-t", f"{duration_s:.3f}"]
+
+    def seek(start: float | None) -> list[str]:
+        args: list[str] = []
+        if start is not None:
+            args += ["-ss", f"{start:.3f}"]
+        if duration_s is not None:
+            args += ["-t", f"{duration_s:.3f}"]
+        return args
+
+    distorted_start = start_s
+    if distorted_shift_s:
+        distorted_start = max(0.0, (start_s or 0.0) + distorted_shift_s)
 
     return [
         ffmpeg, "-hide_banner", "-nostdin",
-        *seek, "-i", str(distorted),
-        *seek, "-i", str(reference),
+        *seek(distorted_start), "-i", str(distorted),
+        *seek(start_s), "-i", str(reference),
         "-lavfi", graph,
         "-f", "null", "-",
     ]

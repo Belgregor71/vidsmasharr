@@ -42,13 +42,28 @@ def test_qsv_uses_global_quality_and_no_lookahead():
     assert cmd[cmd.index("-look_ahead") + 1] == "0"
 
 
-def test_downscale_inserts_a_hardware_scaler_not_a_software_one():
+def test_vaapi_downscale_scales_in_software_before_the_upload():
+    # scale_vaapi softens and colour-shifts on this driver and ignores mode=hq:
+    # 83.0 VMAF against 89.7 for lanczos feeding the same encoder.
     cmd = _cmd(VideoSpec("hevc_vaapi", 26, target_height=1080))
     vf = cmd[cmd.index("-vf") + 1]
-    assert "scale_vaapi" in vf
-    assert "h=1080" in vf
+    assert "scale_vaapi" not in vf
     # -2 keeps the aspect ratio and guarantees an even width.
-    assert "w=-2" in vf
+    assert vf.index("scale=-2:1080:flags=lanczos") < vf.index("hwupload")
+
+
+def test_vaapi_downscale_decodes_in_software_even_when_hw_decode_is_on():
+    # Reading 4K surfaces back out of the GPU for the scaler ran at 1.0 fps;
+    # decoding in software ran at 3.5.
+    on = _cmd(VideoSpec("hevc_vaapi", 26, target_height=1080, hw_decode=True))
+    off = _cmd(VideoSpec("hevc_vaapi", 26, target_height=1080, hw_decode=False))
+    assert on == off
+    assert "-hwaccel" not in on
+
+
+def test_vaapi_without_a_downscale_has_no_scaler():
+    pre, out = build_video_args(VideoSpec("hevc_vaapi", 24, hw_decode=True), DEVICE)
+    assert "-vf" not in out
 
 
 def test_software_downscale_uses_a_software_scaler():
@@ -115,14 +130,16 @@ def test_vmaf_log_path_stays_a_bare_filename():
     assert "/" not in graph.split("log_path=")[1]
 
 
-def test_vmaf_upscales_the_distorted_side_when_the_encode_downscaled():
+def test_vmaf_scores_a_downscale_at_the_output_height():
+    # The reference comes down to the output's size; upscaling the output to
+    # 4K instead cost a perfect downscale 3 points before any encode.
     cmd = build_vmaf_command(
         ffmpeg="ffmpeg", distorted="/s/out.mkv", reference="/s/ref.mkv",
-        log_path="v.json", reference_height=2160,
+        log_path="v.json", score_height=1080,
     )
-    graph = cmd[cmd.index("-lavfi") + 1]
-    # The distorted (first) input is the one scaled back up to reference size.
-    assert graph.startswith("[0:v]scale=-2:2160")
+    dist, ref = cmd[cmd.index("-lavfi") + 1].split(";")[:2]
+    assert "scale=" not in dist
+    assert ref.startswith("[1:v]scale=-2:1080:flags=lanczos")
 
 
 def test_vmaf_omits_scaling_when_resolution_is_unchanged():
@@ -159,12 +176,43 @@ def test_vmaf_omits_the_frame_rate_filter_when_none_is_known():
     assert "fps=" not in cmd[cmd.index("-lavfi") + 1]
 
 
-def test_vmaf_scales_the_distorted_side_before_forcing_the_rate():
-    # Order matters: scale is a distorted-only concern, the rate applies to
+def test_vmaf_scales_the_reference_before_forcing_the_rate():
+    # Order matters: scale is a reference-only concern, the rate applies to
     # both, and format must be last so libvmaf sees a plain planar frame.
     cmd = build_vmaf_command(
         ffmpeg="ffmpeg", distorted="/s/out.mkv", reference="/s/ref.mkv",
-        log_path="v.json", reference_height=1080, fps="24000/1001",
+        log_path="v.json", score_height=1080, fps="24000/1001",
     )
-    dist = cmd[cmd.index("-lavfi") + 1].split(";")[0]
-    assert dist.index("scale=") < dist.index("fps=") < dist.index("format=")
+    ref = cmd[cmd.index("-lavfi") + 1].split(";")[1]
+    assert ref.index("scale=") < ref.index("fps=") < ref.index("format=")
+
+
+def _seeks(cmd: list[str]) -> list[str]:
+    return [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "-ss"]
+
+
+def test_vmaf_shift_moves_only_the_distorted_seek():
+    cmd = build_vmaf_command(
+        ffmpeg="ffmpeg", distorted="/s/out.mkv", reference="/s/ref.mkv",
+        log_path="v.json", start_s=700.0, duration_s=20.0,
+        distorted_shift_s=1001 / 24000,
+    )
+    assert _seeks(cmd) == ["700.042", "700.000"]
+    # Both legs still score the same length.
+    assert [cmd[i + 1] for i, a in enumerate(cmd) if a == "-t"] == ["20.000", "20.000"]
+
+
+def test_vmaf_shift_never_seeks_before_the_start():
+    cmd = build_vmaf_command(
+        ffmpeg="ffmpeg", distorted="/s/out.mkv", reference="/s/ref.mkv",
+        log_path="v.json", start_s=0.0, distorted_shift_s=-0.042,
+    )
+    assert _seeks(cmd) == ["0.000", "0.000"]
+
+
+def test_vmaf_without_a_shift_seeks_both_legs_alike():
+    cmd = build_vmaf_command(
+        ffmpeg="ffmpeg", distorted="/s/out.mkv", reference="/s/ref.mkv",
+        log_path="v.json", start_s=700.0,
+    )
+    assert _seeks(cmd) == ["700.000", "700.000"]

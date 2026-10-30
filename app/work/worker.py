@@ -478,7 +478,7 @@ def run_decision(
         quality = verify.check_quality(
             source, dest, source=info, config=config, target_vmaf=float(target),
             work_dir=Path(config.scratch_dir) / "vmaf",
-            downscaled=bool(detail.get("target_height")),
+            target_height=detail.get("target_height"),
             threads=max(1, window.threads // 2),
             progress=progress,
         )
@@ -584,6 +584,7 @@ def run(
     ignore_schedule: bool = False,
     wait_for_streams: bool = False,
     reload=None,
+    yield_when=None,
     progress=print,
 ) -> WorkerStats:
     """Work through the queue until the window, the queue or a ceiling stops it.
@@ -595,6 +596,9 @@ def run(
     `reload` is called before each job for a fresh config, so an always-on
     worker notices config.yaml edits -- turning deletion on, say -- without a
     restart. If it raises, the config already in hand is kept.
+
+    `yield_when` is asked between jobs; True ends the run so the caller can do
+    something that must not overlap an encode, like the nightly rescan.
     """
     lock = _acquire_lock(config)
     if lock is None:
@@ -605,7 +609,7 @@ def run(
         return _run(
             db, config, limit=limit, execute=execute,
             ignore_schedule=ignore_schedule, wait_for_streams=wait_for_streams,
-            reload=reload, progress=progress,
+            reload=reload, yield_when=yield_when, progress=progress,
         )
     finally:
         lock.close()
@@ -613,7 +617,7 @@ def run(
 
 def _run(
     db: Database, config, *, limit, execute, ignore_schedule, wait_for_streams,
-    reload, progress,
+    reload, progress, yield_when=None,
 ) -> WorkerStats:
     stats = WorkerStats()
     started = time.monotonic()
@@ -672,6 +676,10 @@ def _run(
                 minutes = (time.monotonic() - paused_since) / 60
                 progress(f"  resumed after {minutes:.0f} min: {window.reason}")
             paused_since = None
+
+        if yield_when is not None and yield_when():
+            stats.stopped_because = "yielding for the nightly library refresh"
+            break
 
         # Anything approved on /review since the last pass. This sits inside the
         # window check on purpose: installing is a multi-gigabyte copy off
@@ -1168,7 +1176,7 @@ def recheck_quarantined(db: Database, config, *, progress=print) -> RecheckStats
                 Path(row["path"]), candidate, source=info, config=config,
                 target_vmaf=float(target),
                 work_dir=Path(config.scratch_dir) / "vmaf",
-                downscaled=bool(detail.get("target_height")),
+                target_height=detail.get("target_height"),
                 threads=max(1, config.schedule.night_threads // 2),
                 progress=None,
             )

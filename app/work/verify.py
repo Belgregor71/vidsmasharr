@@ -34,6 +34,10 @@ DURATION_TOLERANCE_MIN_S = 1.0
 # An output at or above this fraction of the source did not earn its CPU.
 MAX_ACCEPTABLE_SIZE_RATIO = 0.98
 
+# A frame scoring below this is not a weak encode but two different pictures
+# compared: the sign of a sample paired one frame off. See check_quality.
+MISPAIRED_FRAME_VMAF = 40.0
+
 
 @dataclass
 class Verification:
@@ -171,7 +175,7 @@ def check_quality(
     config,
     target_vmaf: float,
     work_dir: Path,
-    downscaled: bool = False,
+    target_height: int | None = None,
     threads: int = 2,
     progress=None,
 ) -> Verification:
@@ -179,6 +183,14 @@ def check_quality(
 
     Scoring the mean of the means would let one badly handled scene hide behind
     two easy ones, and the badly handled scene is the whole reason to check.
+
+    A sample that misses with near-zero frames in it is scored again with the
+    output shifted one frame each way, and the best pairing counts. That shape
+    is a pairing fault, not an encode fault: some sources carry two frames on
+    one timestamp, the encoder re-times them evenly, and from there on every
+    output frame is scored against its neighbour. Mushoku Tensei S02E19 scored
+    44.2 at 12m that way; shifted one frame its PSNR went from 34 dB to 43 dB.
+    A real encode fault scores just as badly shifted, so it still fails.
     """
     result = Verification()
     floor = target_vmaf - config.quality.vmaf_fail_margin
@@ -195,22 +207,43 @@ def check_quality(
     for offset in offsets:
         if progress:
             progress(f"      VMAF sample at {offset / 60:.0f}m ...")
-        score = vmaf.score(
-            output, source_path,
-            ffmpeg=config.vmaf_ffmpeg,
-            work_dir=work_dir,
-            reference_height=source.v_height if downscaled else None,
-            threads=threads,
-            start_s=offset,
-            duration_s=float(config.quality.vmaf_sample_seconds),
-            # Both legs on one cadence, or framesync mispairs ~3 frames in 24
-            # and the samples come back tens of points low. See
-            # build_vmaf_command.
-            fps=source.v_fps,
-        )
+        def measure(shift_s: float = 0.0) -> vmaf.VmafScore:
+            return vmaf.score(
+                output, source_path,
+                ffmpeg=config.vmaf_ffmpeg,
+                work_dir=work_dir,
+                score_height=target_height,
+                threads=threads,
+                start_s=offset,
+                duration_s=float(config.quality.vmaf_sample_seconds),
+                # Both legs on one cadence, or framesync mispairs ~3 frames in
+                # 24 and the samples come back tens of points low. See
+                # build_vmaf_command.
+                fps=source.v_fps,
+                distorted_shift_s=shift_s,
+            )
+
+        score = measure()
         if not score.ok:
             # Could not measure means could not verify. Never a pass.
             return result.fail(f"VMAF could not be measured: {score.error}")
+
+        if (score.mean < floor and score.min is not None
+                and score.min < MISPAIRED_FRAME_VMAF and source.v_fps):
+            best_shift = 0
+            for frames in (1, -1):
+                if progress:
+                    progress(f"      re-pairing the {offset / 60:.0f}m sample, {frames:+d} frame ...")
+                shifted = measure(frames / source.v_fps)
+                if shifted.ok and shifted.mean > score.mean:
+                    score, best_shift = shifted, frames
+                if score.mean >= floor:
+                    break
+            if best_shift:
+                result.warnings.append(
+                    f"the {offset / 60:.0f}m sample only lines up shifted "
+                    f"{best_shift:+d} frame (the source has irregular timestamps)"
+                )
 
         means.append(score.mean)
         result.samples.append(round(score.mean, 2))

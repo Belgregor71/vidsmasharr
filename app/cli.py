@@ -29,7 +29,7 @@ from app.identity import resolve
 from app.plan import calibrate, planner
 from app.plan.profiles import resolve_ladder
 from app.scan import index
-from app.work import schedule, worker
+from app.work import refresh, schedule, worker
 from app.scan.walker import diagnose_roots
 
 GB = 1024**3
@@ -282,6 +282,9 @@ def _work_forever(args, db: Database) -> int:
     itself. Config is re-read before every job, so edits need no restart. A
     stop reason is logged once, not every five minutes.
 
+    Once a night the run yields between jobs for a library rescan and re-plan
+    (see app.work.refresh), so new downloads queue themselves.
+
     The delete ceiling is per run, and this would start a fresh run five
     minutes after hitting it. So hitting it stops the worker until tomorrow.
     """
@@ -304,15 +307,21 @@ def _work_forever(args, db: Database) -> int:
             config = _config(args)
         except Exception as exc:  # keep the last good config over a bad edit
             _stamped(f"  config reload failed, keeping the old one: {exc}")
+        if refresh.due(db, config):
+            for line in refresh.run(db, config).lines:
+                _stamped(line)
         stats = worker.run(
             db, config,
             execute=args.execute,
             wait_for_streams=True,
             reload=lambda: _config(args),
+            yield_when=lambda: refresh.due(db, config),
             progress=_stamped,
         )
         if stats.attempted:
             _stamped(stats.summary())
+        if refresh.due(db, config):
+            continue  # it yielded for the refresh: do it now, not in five minutes
         if stats.hit_delete_ceiling:
             ceiling_hit_on = today
         if stats.stopped_because != last_reason:
