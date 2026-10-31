@@ -530,6 +530,56 @@ class TestPlannerBuild:
         assert db.scalar("SELECT state FROM decision WHERE file_id=?", (file_id,)) \
             == "running"
 
+    def pin(self, db, file_id, *, state="pending", profile="hand qp21"):
+        db.execute(
+            "UPDATE decision SET state=?, profile=?, pinned_size="
+            "(SELECT size_bytes FROM media_file WHERE id=?) WHERE file_id=?",
+            (state, profile, file_id, file_id),
+        )
+
+    def test_rebuilding_without_a_pin_undoes_a_hand_edit(self, db, config, ladder):
+        file_id = add_file(db, "/media/tv/a.mkv")
+        planner.build(db, config, ladder=ladder)
+        db.execute("UPDATE decision SET profile='hand qp21' WHERE file_id=?", (file_id,))
+
+        planner.build(db, config, ladder=ladder)
+        assert db.scalar("SELECT profile FROM decision") != "hand qp21"
+
+    @pytest.mark.parametrize("state", ["pending", "skipped"])
+    def test_rebuilding_keeps_a_pinned_decision(self, db, config, ladder, state):
+        pinned = add_file(db, "/media/tv/a.mkv")
+        other = add_file(db, "/media/tv/b.mkv")
+        planner.build(db, config, ladder=ladder)
+        self.pin(db, pinned, state=state)
+
+        stats = planner.build(db, config, ladder=ladder)
+        assert stats.preserved == 1
+        assert stats.considered == 1
+        row = db.query("SELECT * FROM decision WHERE file_id=?", (pinned,))[0]
+        assert (row["state"], row["profile"]) == (state, "hand qp21")
+        assert db.scalar("SELECT COUNT(*) FROM decision WHERE file_id=?", (other,)) == 1
+
+    def test_a_pin_ends_when_the_file_is_replaced(self, db, config, ladder):
+        file_id = add_file(db, "/media/tv/a.mkv")
+        planner.build(db, config, ladder=ladder)
+        self.pin(db, file_id, state="skipped")
+        db.execute("UPDATE media_file SET size_bytes=size_bytes+1 WHERE id=?", (file_id,))
+
+        planner.build(db, config, ladder=ladder)
+        row = db.query("SELECT * FROM decision WHERE file_id=?", (file_id,))[0]
+        assert row["state"] == "pending"
+        assert row["profile"] != "hand qp21"
+        assert row["pinned_size"] is None
+
+    def test_a_pin_on_a_missing_file_is_dropped(self, db, config, ladder):
+        file_id = add_file(db, "/media/tv/a.mkv")
+        planner.build(db, config, ladder=ladder)
+        self.pin(db, file_id)
+        db.execute("UPDATE media_file SET missing=1 WHERE id=?", (file_id,))
+
+        planner.build(db, config, ladder=ladder)
+        assert db.scalar("SELECT COUNT(*) FROM decision") == 0
+
     def test_content_class_falls_back_to_the_library_root(self, db, config, ladder):
         add_file(db, "/media/movies/film.mkv", root="/media/movies", duration=7200.0,
                  size=8 * GB, bitrate=12_000_000)

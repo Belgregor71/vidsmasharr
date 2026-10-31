@@ -312,6 +312,17 @@ CREATE INDEX idx_bench_class ON bench_result(run_id, content_class);
 """)
 
 
+# --- 9: decisions a person set by hand --------------------------------------
+# The planner rebuilds pending and skipped rows, so a file requeued at a lower
+# qp went back to the rung that had just failed it, and a file skipped because
+# it would not shrink went back in the queue. Harmless when `app plan` was typed
+# by hand; not once the worker re-plans every night. A row with this set belongs
+# to whoever set it for as long as the file is that size. See planner.PINNED.
+migration("""
+ALTER TABLE decision ADD COLUMN pinned_size INTEGER;
+""")
+
+
 class Database:
     """Thread-local connections over one SQLite file in WAL mode."""
 
