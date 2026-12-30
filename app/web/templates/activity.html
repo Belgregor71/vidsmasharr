@@ -135,6 +135,7 @@
   These stay out of the queue until you put them back with
   <code>app work --retry-failed</code>. Outputs that failed verification are kept
   in <code>scratch/quarantine</code> with the reason beside them.
+  {% if failed > failures | length %}Showing the first {{ failures | length }} of {{ failed }}.{% endif %}
 </p>
 <table>
   <thead><tr><th>File</th><th>Why</th></tr></thead>

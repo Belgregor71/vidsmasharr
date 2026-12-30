@@ -85,6 +85,9 @@ schedule:
   # Suspend encoding while anyone is actually watching, so we don't fight Plex
   # for /dev/dri and the disks.
   pause_when_streaming: true
+  # The always-on worker scans and re-plans once each night window, so new
+  # downloads join the queue without a hand-run `app scan` + `app plan`.
+  nightly_refresh: true
 
 quality:
   # You rewatch films and burn through shows, so films get the stricter target.

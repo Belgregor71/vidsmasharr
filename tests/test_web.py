@@ -1,4 +1,6 @@
 import json
+import re
+import struct
 import time
 
 import pytest
@@ -86,6 +88,8 @@ class TestPages:
         assert response.status_code == 200
         assert "The Show" in response.text
         assert "1.00 GB" in response.text  # reclaimable = the 720p copy
+        # Every copy can be chosen, including the one already suggested.
+        assert response.text.count("/keeper") == 2
 
     def test_duplicates_filter_needs_human(self, client, db):
         seed_duplicate(db)
@@ -119,6 +123,21 @@ class TestActionsAreReportOnly:
         assert row["status"] == "chosen"
         # Reclaimable is recomputed against the new keeper.
         assert row["reclaimable_bytes"] == 4 * GB
+
+    def test_confirming_the_suggested_keeper_closes_the_group(self, client, db):
+        """The suggested row is a proposal, so it needs a button of its own."""
+        seed_duplicate(db)
+        group = db.one("SELECT id, keeper_file_id FROM duplicate_group")
+
+        client.post(
+            f"/duplicates/{group['id']}/keeper",
+            data={"file_id": group["keeper_file_id"]},
+        )
+
+        row = db.one("SELECT * FROM duplicate_group")
+        assert row["keeper_file_id"] == group["keeper_file_id"]
+        assert row["status"] == "chosen"
+        assert row["needs_human"] == 0
 
     def test_dismiss_survives_a_rebuild(self, client, db):
         seed_duplicate(db)
@@ -259,6 +278,23 @@ class TestActivityPage:
         assert "ladder-ratio" in text
         assert "too few to act on" in text
 
+    def test_the_failed_tile_counts_past_the_list_limit(self, client, db):
+        now = time.time()
+        for index in range(51):
+            db.execute(
+                "INSERT INTO media_file (path, library_root, size_bytes, mtime, "
+                "first_seen, last_seen) VALUES (?,'/media/tv',?,?,?,?)",
+                (f"/media/tv/{index}.mkv", GB, now, now, now),
+            )
+            db.execute(
+                "INSERT INTO decision (file_id, action, reason, state, created_at) "
+                "VALUES (last_insert_rowid(), 'encode', 'because', 'failed', ?)",
+                (now,),
+            )
+        text = client.get("/activity").text
+        assert '<span class="k">51</span>' in text
+        assert "Showing the first 50 of 51." in text
+
     def test_the_header_banner_tells_the_truth_about_deletion(self, db, tmp_path):
         from fastapi.testclient import TestClient
         from app.web.app import create_app
@@ -382,3 +418,38 @@ class TestReview:
 
         text = client.get("/review").text
         assert "/media/vidsmasharr-test/Pride.mkv" in text
+
+
+class TestFavicon:
+    def test_the_root_path_browsers_actually_ask_for_is_served(self, client):
+        response = client.get("/favicon.ico")
+
+        assert response.status_code == 200
+        assert response.headers["content-type"] == "image/x-icon"
+
+    def test_the_ico_carries_the_three_sizes_the_link_tag_advertises(self, client):
+        blob = client.get("/favicon.ico").content
+        reserved, kind, count = struct.unpack("<HHH", blob[:6])
+
+        assert (reserved, kind) == (0, 1)
+        widths = []
+        for i in range(count):
+            entry = blob[6 + 16 * i : 22 + 16 * i]
+            width, _, _, _, _, _, size, offset = struct.unpack("<BBBBHHII", entry)
+            widths.append(width or 256)
+            # A zero-length or dangling entry renders as a blank tab, which is
+            # worse than no favicon at all.
+            assert blob[offset : offset + size].startswith(b"\x89PNG\r\n\x1a\n")
+        assert widths == [16, 32, 48]
+
+    def test_every_icon_the_page_links_to_exists(self, client):
+        head = client.get("/").text
+
+        hrefs = re.findall(r'<link rel="[^"]*icon[^"]*" href="([^"]+)"', head)
+        assert sorted(hrefs) == [
+            "/static/apple-touch-icon.png",
+            "/static/favicon.ico",
+            "/static/favicon.svg",
+        ]
+        for href in hrefs:
+            assert client.get(href).status_code == 200, href

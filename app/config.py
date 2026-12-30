@@ -102,6 +102,9 @@ class ScheduleConfig(BaseModel):
     pause_when_streaming: bool = True
     # While paused for a stream, how often to ask Tautulli whether it has ended.
     plex_poll_seconds: int = 30
+    # Once each night window the always-on worker scans the libraries and
+    # re-plans, so new downloads join the queue without a hand-run scan.
+    nightly_refresh: bool = True
 
 
 class QualityConfig(BaseModel):

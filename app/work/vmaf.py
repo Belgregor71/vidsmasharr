@@ -38,12 +38,13 @@ def score(
     *,
     ffmpeg: str,
     work_dir: Path,
-    reference_height: int | None = None,
+    score_height: int | None = None,
     threads: int = 2,
     timeout: int = 3600,
     start_s: float | None = None,
     duration_s: float | None = None,
     fps: str | float | None = None,
+    distorted_shift_s: float = 0.0,
 ) -> VmafScore:
     """Score one file, or one segment of it, against its reference."""
     work_dir.mkdir(parents=True, exist_ok=True)
@@ -54,8 +55,9 @@ def score(
     # build_vmaf_command. Absolute paths break filter parsing.
     cmd = build_vmaf_command(
         ffmpeg=ffmpeg, distorted=distorted.resolve(), reference=reference.resolve(),
-        log_path=log_name, threads=threads, reference_height=reference_height,
+        log_path=log_name, threads=threads, score_height=score_height,
         start_s=start_s, duration_s=duration_s, fps=fps,
+        distorted_shift_s=distorted_shift_s,
     )
 
     try:

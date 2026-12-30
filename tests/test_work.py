@@ -488,6 +488,66 @@ class TestQualityGate:
         assert not result.ok
         assert "could not be measured" in result.summary
 
+    def _scored_by_shift(self, monkeypatch, by_shift):
+        """vmaf.score that answers per distorted shift, in frames at 24 fps."""
+        calls = []
+
+        def fake(*a, distorted_shift_s=0.0, **k):
+            frames = round(distorted_shift_s * 24)
+            calls.append(frames)
+            mean, minimum = by_shift[frames]
+            return vmaf.VmafScore(mean=mean, min=minimum, p1=minimum)
+
+        monkeypatch.setattr(vmaf, "score", fake)
+        return calls
+
+    def _check(self, tmp_path, config, **kwargs):
+        return verify.check_quality(
+            tmp_path / "src.mkv", tmp_path / "out.mkv", source=fake_info(),
+            config=config, target_vmaf=92.0, work_dir=tmp_path, **kwargs,
+        )
+
+    def test_a_sample_paired_one_frame_off_is_re_paired(self, tmp_path, config, monkeypatch):
+        # Duplicate source timestamps: unshifted, frames score near zero.
+        calls = self._scored_by_shift(monkeypatch, {0: (44.2, 0.0), 1: (93.0, 85.0), -1: (40.0, 0.0)})
+        result = self._check(tmp_path, config)
+        assert result.ok, result.summary
+        assert "shifted +1 frame" in " ".join(result.warnings)
+        # Found on the first try, so -1 is never paid for.
+        assert -1 not in calls
+
+    def test_re_pairing_keeps_the_best_shift_even_when_it_still_fails(
+        self, tmp_path, config, monkeypatch
+    ):
+        self._scored_by_shift(monkeypatch, {0: (44.2, 0.0), 1: (60.0, 0.0), -1: (80.0, 10.0)})
+        result = self._check(tmp_path, config)
+        assert not result.ok
+        assert "VMAF 80.0" in result.summary
+
+    def test_a_plain_quality_miss_is_not_re_paired(self, tmp_path, config, monkeypatch):
+        # No near-zero frames: a soft encode, not a pairing fault. Retrying
+        # would only spend two more scoring runs on a file that fails anyway.
+        calls = self._scored_by_shift(monkeypatch, {0: (87.0, 78.0)})
+        result = self._check(tmp_path, config)
+        assert not result.ok
+        assert set(calls) == {0}
+
+    def test_a_passing_sample_is_scored_once(self, tmp_path, config, monkeypatch):
+        calls = self._scored_by_shift(monkeypatch, {0: (95.0, 2.0)})
+        assert self._check(tmp_path, config).ok
+        assert set(calls) == {0}
+
+    def test_a_downscale_is_scored_at_its_target_height(self, tmp_path, config, monkeypatch):
+        seen = {}
+
+        def fake(*a, **k):
+            seen.update(k)
+            return vmaf.VmafScore(mean=95.0, min=90.0, p1=90.0)
+
+        monkeypatch.setattr(vmaf, "score", fake)
+        self._check(tmp_path, config, target_height=1080)
+        assert seen["score_height"] == 1080
+
     def test_the_margin_allows_a_small_shortfall(self, tmp_path, config, monkeypatch):
         config.quality.vmaf_fail_margin = 3.0
         monkeypatch.setattr(vmaf, "score", self._score(92.5))
@@ -1264,6 +1324,38 @@ class TestApprovalFromReview:
 
         assert stats.attempted == 0
         assert "delete_original_on_success is off" in stats.stopped_because
+
+    def test_the_loop_installs_held_outputs_once_the_master_switch_is_on(
+        self, db, config, tmp_path, monkeypatch
+    ):
+        """No approval stage: with deletion on, nothing waits for a human."""
+        self._held(db, config, tmp_path, monkeypatch, state="held")
+        config.safety.delete_original_on_success = True
+        monkeypatch.setattr(
+            schedule, "may_work_now",
+            lambda cfg: schedule.WorkWindow(True, 4, 0, "test", is_night=True),
+        )
+
+        stats = worker.run(db, config, limit=1, execute=True, progress=None)
+
+        assert stats.installed == 1
+        assert stats.deleted == 1
+        assert db.scalar("SELECT COUNT(*) FROM decision") == 0
+        assert db.one("SELECT * FROM outcome")["original_deleted"] == 1
+
+    def test_the_loop_leaves_held_outputs_alone_while_the_switch_is_off(
+        self, db, config, tmp_path, monkeypatch
+    ):
+        self._held(db, config, tmp_path, monkeypatch, state="held")
+        monkeypatch.setattr(
+            schedule, "may_work_now",
+            lambda cfg: schedule.WorkWindow(True, 4, 0, "test", is_night=True),
+        )
+
+        stats = worker.run(db, config, limit=1, execute=True, progress=None)
+
+        assert stats.installed == 0
+        assert db.scalar("SELECT state FROM decision") == "held"
 
     def test_rejecting_removes_both_copies_and_never_the_original(
         self, db, config, tmp_path, monkeypatch

@@ -24,7 +24,8 @@ Decision states:
     skipped      we decided not to act, and the reason is recorded
 
 Anything in another state has been picked up by Phase 3 and is no longer ours
-to regenerate.
+to regenerate. Neither is a row a person pinned: set `pinned_size` to the file's
+size when requeueing at another qp or skipping by hand, or the next plan undoes it.
 """
 
 from __future__ import annotations
@@ -50,6 +51,13 @@ SKIPPED = "skipped"
 
 # States this module owns and rebuilds. Everything else belongs to the worker.
 REGENERABLE = (PENDING, PROVISIONAL, DEFERRED, SKIPPED)
+
+# A pin lasts only while the file it was set on is still there: "output larger
+# than source" says nothing about the better release Sonarr swapped in.
+PINNED = (
+    "SELECT d.file_id FROM decision d JOIN media_file mf ON mf.id = d.file_id "
+    "WHERE d.pinned_size = mf.size_bytes AND mf.missing = 0"
+)
 
 
 @dataclass
@@ -89,7 +97,7 @@ class PlanStats:
                 f"{hours / 8:,.0f} night(s) at 8h"
             )
         if self.preserved:
-            lines.append(f"  left alone {self.preserved} decision(s) already in flight")
+            lines.append(f"  left alone {self.preserved} decision(s) in flight or pinned")
         if self.keepers:
             lines.append(
                 f"  keepers    {self.keepers} queued from the x265 list "
@@ -181,7 +189,7 @@ def build(
         row["file_id"]
         for row in db.query(
             "SELECT file_id FROM decision WHERE state NOT IN "
-            "(?, ?, ?, ?)", REGENERABLE
+            f"(?, ?, ?, ?) OR file_id IN ({PINNED})", REGENERABLE
         )
     }
     stats.preserved = len(in_flight)
@@ -214,7 +222,8 @@ def build(
     db.execute("BEGIN")
     try:
         db.execute(
-            "DELETE FROM decision WHERE state IN (?, ?, ?, ?)", REGENERABLE
+            "DELETE FROM decision WHERE state IN (?, ?, ?, ?) "
+            f"AND file_id NOT IN ({PINNED})", REGENERABLE
         )
         for facts, decision in planned:
             if decision.action == SKIP:
