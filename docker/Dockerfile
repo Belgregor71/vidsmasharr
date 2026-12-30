@@ -60,15 +60,19 @@ https://repo.jellyfin.org/debian bookworm main" \
     # cannot score quality. Encoding needs its VAAPI/QSV support; scoring needs
     # libvmaf. Rather than compromise on either, carry a second static build
     # used only for VMAF. It never encodes, so its lack of VAAPI is irrelevant.
+    #
+    # Pinned, because its score decides whether an original is deleted: a new
+    # build must be a choice, checked against a known pass and a known fail.
+    # Only month-end builds are kept (for two years), so pin one of those.
     apt-get install -y --no-install-recommends xz-utils; \
-    ( curl -fsSL --retry 3 \
-        "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" \
-        -o /tmp/ffvmaf.tar.xz \
-      && mkdir -p /opt/ffmpeg-vmaf \
-      && tar xJf /tmp/ffvmaf.tar.xz -C /opt/ffmpeg-vmaf --strip-components=1 \
-      && /opt/ffmpeg-vmaf/bin/ffmpeg -hide_banner -filters | grep -q libvmaf \
-      && echo "VMAF binary installed with libvmaf support" ) \
-      || echo "WARNING: VMAF-capable ffmpeg unavailable; the ladder cannot be calibrated."; \
+    curl -fsSL --retry 3 \
+        "https://github.com/FFmpeg-Builds/FFmpeg-Builds/releases/download/autobuild-2026-10-31-12-59/ffmpeg-N-128227-g4811625b5f-linux64-gpl.tar.xz" \
+        -o /tmp/ffvmaf.tar.xz; \
+    echo "67929be39bbb696f41d3295686597a439aeac902f61d82be660ccc1453c1fdfb  /tmp/ffvmaf.tar.xz" \
+        | sha256sum -c -; \
+    mkdir -p /opt/ffmpeg-vmaf; \
+    tar xJf /tmp/ffvmaf.tar.xz -C /opt/ffmpeg-vmaf --strip-components=1; \
+    /opt/ffmpeg-vmaf/bin/ffmpeg -hide_banner -filters | grep -q libvmaf; \
     rm -f /tmp/ffvmaf.tar.xz; \
     \
     apt-get purge -y curl gnupg xz-utils; \
@@ -90,13 +94,9 @@ ENV LIBVA_DRIVERS_PATH="/usr/lib/jellyfin-ffmpeg/lib/dri:/usr/lib/x86_64-linux-g
 
 WORKDIR /app
 
-COPY pyproject.toml /app/
+COPY pyproject.toml docker/requirements.txt /app/
 RUN python3 -m venv /opt/venv \
-    && /opt/venv/bin/pip install --no-cache-dir --upgrade pip \
-    && /opt/venv/bin/pip install --no-cache-dir \
-        "fastapi>=0.110" "uvicorn[standard]>=0.27" "jinja2>=3.1" \
-        "pydantic>=2.6" "pydantic-settings>=2.2" "pyyaml>=6.0" \
-        "httpx>=0.27" "apscheduler>=3.10" "python-multipart>=0.0.9"
+    && /opt/venv/bin/pip install --no-cache-dir -r requirements.txt
 
 ENV PATH="/opt/venv/bin:${PATH}"
 
