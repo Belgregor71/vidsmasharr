@@ -8,6 +8,8 @@ command than the one we ship is worse than no benchmark.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from fractions import Fraction
+from math import floor
 from pathlib import Path
 
 # Quality knob per encoder. Lower value = higher quality for all three.
@@ -216,6 +218,13 @@ def build_vmaf_command(
     against mean 98.2 with min 93.4 forced. Every number this project produced
     before 2026-09-05 is understated for that reason.
 
+    Each leg is zeroed on its first frame *before* `fps`, and the seek lands
+    midway between two frames. `fps` rounds to the nearest slot, so a sample
+    starting half a frame off the grid let a 1 ms wobble drop a frame from one
+    leg and not the other; a seek landing on a frame let the wobble decide
+    which leg kept it. Trigun Stampede S01E06 scored 72.7 that way, and 93.9
+    with its frames paired correctly.
+
     `start_s` and `duration_s` score one segment instead of the whole file,
     which is how verification works in production: three 20-second samples of a
     45-minute episode answer the question in a minute rather than an hour. The
@@ -237,8 +246,8 @@ def build_vmaf_command(
     # Pass a bare filename and run ffmpeg with cwd set to the log's directory
     # instead -- that works identically on Linux and Windows.
     graph = (
-        f"[0:v]{rate}setpts=PTS-STARTPTS,format=yuv420p[dist];"
-        f"[1:v]{scale}{rate}setpts=PTS-STARTPTS,format=yuv420p[ref];"
+        f"[0:v]setpts=PTS-STARTPTS,{rate}format=yuv420p[dist];"
+        f"[1:v]{scale}setpts=PTS-STARTPTS,{rate}format=yuv420p[ref];"
         f"[dist][ref]libvmaf=log_fmt=json:log_path={_escape_filter_path(log_path)}"
         f":n_threads={threads}"
     )
@@ -250,6 +259,10 @@ def build_vmaf_command(
         if duration_s is not None:
             args += ["-t", f"{duration_s:.3f}"]
         return args
+
+    if fps and start_s:
+        frame_rate = Fraction(str(fps))
+        start_s = float((floor(start_s * frame_rate) + Fraction(1, 2)) / frame_rate)
 
     distorted_start = start_s
     if distorted_shift_s:

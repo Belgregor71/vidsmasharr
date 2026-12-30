@@ -4,6 +4,10 @@ These lock in details that are easy to break silently and expensive to discover
 on a NAS three weeks into a run.
 """
 
+from fractions import Fraction
+
+import pytest
+
 from app.work.ffmpeg_cmd import (
     VideoSpec, build_encode_command, build_vmaf_command, build_video_args, is_hardware,
 )
@@ -216,3 +220,29 @@ def test_vmaf_without_a_shift_seeks_both_legs_alike():
         log_path="v.json", start_s=700.0,
     )
     assert _seeks(cmd) == ["700.000", "700.000"]
+
+
+@pytest.mark.parametrize("fps", [24000 / 1001, "24000/1001", 25.0])
+@pytest.mark.parametrize("start_s", [328.0, 700.0, 707.52, 1072.0])
+def test_vmaf_seeks_midway_between_frames(fps, start_s):
+    # On a frame, a 1 ms timestamp wobble decides which leg keeps it.
+    cmd = build_vmaf_command(
+        ffmpeg="ffmpeg", distorted="/s/out.mkv", reference="/s/ref.mkv",
+        log_path="v.json", start_s=start_s, fps=fps,
+    )
+    seeks = _seeks(cmd)
+    assert seeks[0] == seeks[1]
+    rate = float(Fraction(str(fps)))
+    assert float(seeks[0]) * rate % 1 == pytest.approx(0.5, abs=0.02)
+    assert abs(float(seeks[0]) - start_s) <= 0.5 / rate + 0.001
+
+
+def test_vmaf_zeroes_each_leg_before_forcing_the_rate():
+    # The other way round, fps rounds a half-frame phase and drops different
+    # frames from each leg: good encodes then score 0.0 on some frames.
+    cmd = build_vmaf_command(
+        ffmpeg="ffmpeg", distorted="/s/out.mkv", reference="/s/ref.mkv",
+        log_path="v.json", fps="24000/1001",
+    )
+    for leg in cmd[cmd.index("-lavfi") + 1].split(";")[:2]:
+        assert leg.index("setpts=") < leg.index("fps=")
