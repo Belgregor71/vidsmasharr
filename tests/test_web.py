@@ -278,6 +278,23 @@ class TestActivityPage:
         assert "ladder-ratio" in text
         assert "too few to act on" in text
 
+    def test_the_failed_tile_counts_past_the_list_limit(self, client, db):
+        now = time.time()
+        for index in range(51):
+            db.execute(
+                "INSERT INTO media_file (path, library_root, size_bytes, mtime, "
+                "first_seen, last_seen) VALUES (?,'/media/tv',?,?,?,?)",
+                (f"/media/tv/{index}.mkv", GB, now, now, now),
+            )
+            db.execute(
+                "INSERT INTO decision (file_id, action, reason, state, created_at) "
+                "VALUES (last_insert_rowid(), 'encode', 'because', 'failed', ?)",
+                (now,),
+            )
+        text = client.get("/activity").text
+        assert '<span class="k">51</span>' in text
+        assert "Showing the first 50 of 51." in text
+
     def test_the_header_banner_tells_the_truth_about_deletion(self, db, tmp_path):
         from fastapi.testclient import TestClient
         from app.web.app import create_app

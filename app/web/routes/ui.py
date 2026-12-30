@@ -213,7 +213,7 @@ def activity(request: Request):
         request, "activity.html",
         totals=totals, outcomes=outcomes, running=running, failures=failures,
         accuracy=accuracy,
-        failed=len(failures),
+        failed=db.scalar("SELECT COUNT(*) FROM decision WHERE state='failed'") or 0,
         held=db.scalar("SELECT COUNT(*) FROM decision WHERE state='held'") or 0,
         models=report.size + report.speed,
         model_warnings=report.warnings,
